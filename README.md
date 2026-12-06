@@ -3,11 +3,11 @@
 # 桌面多模态 AI 助手
 
 <p align="center">
-  <img src="./build/icon.png" alt="桌面多模态 AI 助手（支持主流平台隐身，腾讯会议，其它具体需要自行测试）" width="128" />
+  <img src="./build/icon.png" alt="桌面多模态 AI 助手" width="128" />
 </p>
 
 <p align="center">
-  面向中文用户的 Electron AI 桌面助手，提供截屏分析、文字对话和实时语音转录。
+  面向中文用户的 Electron AI 桌面助手，提供截屏分析、文字对话和实时语音转录。（支持主流平台隐身，腾讯会议，其它具体需要自行测试）
 </p>
 
 ## 宣传视频
