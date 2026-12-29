@@ -534,8 +534,8 @@ export function getImageExtension(base64: string): '.jpg' | '.png' {
 }
 
 export const DEEPSEEK_API_BASE_URL = 'https://api.deepseek.com'
-export const DEEPSEEK_DEFAULT_MODEL = 'deepseek-v4-flash'
-export const DEEPSEEK_MODELS = ['deepseek-v4-flash', 'deepseek-v4-pro'] as const
+export const DEEPSEEK_DEFAULT_MODEL = 'deepseek-flash'
+export const DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-v4-pro'] as const
 
 export const DEFAULT_CHAT_SYSTEM_PROMPT =
   '你是一名准确、简洁的中文 AI 助手。直接回答用户问题；信息不足时明确说明。除非用户另有要求，否则使用中文回答。'
