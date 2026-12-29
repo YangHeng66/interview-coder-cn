@@ -27,6 +27,9 @@ vi.mock('ws', async () => {
     send(_data: unknown, callback?: (error?: Error) => void) {
       callback?.()
     }
+    ping() {
+      this.emit('pong')
+    }
     close() {
       this.readyState = 3
     }
@@ -167,7 +170,7 @@ describe('Volcengine replay of the scripted mock interview', () => {
     expect(lastAsking('先简单做个自我介绍')).toContain('欢迎参加今天的面试')
     expect(lastAsking('有什么区别')).toContain('聊聊前端性能')
     expect(lastAsking('怎么减少回流')).toContain('这个我了解了')
-    expect(lastAsking('好在哪里')).toContain('响应式原理')
+    expect(lastAsking('好在哪里')).toContain('有什么不同')
     expect(lastAsking('优化方案')).toContain('最后一道场景题')
 
     // Volcengine repeats unchanged results while nobody speaks; that is not speech keeping a turn open

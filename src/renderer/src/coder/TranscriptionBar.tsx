@@ -41,6 +41,7 @@ const labels = {
   idle: '待发送',
   connecting: '连接中',
   listening: '正在识别',
+  reconnecting: '连接断开，正在重连',
   finishing: '正在结束',
   stopped: '已停止',
   error: '连接失败'

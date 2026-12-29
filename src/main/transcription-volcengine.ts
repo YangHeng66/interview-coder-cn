@@ -1,11 +1,25 @@
-export type VolcengineUtterance = { text: string; definite: boolean }
+export type VolcengineUtterance = {
+  text: string
+  definite: boolean
+  /** Place in the audio sent on this connection */
+  startMs?: number
+  endMs?: number
+}
 
 export function parseVolcengineUtterances(value: unknown): VolcengineUtterance[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((item) => {
     if (!item || typeof item !== 'object') return []
-    const { text, definite } = item as Record<string, unknown>
-    return typeof text === 'string' ? [{ text, definite: definite === true }] : []
+    const { text, definite, start_time, end_time } = item as Record<string, unknown>
+    if (typeof text !== 'string') return []
+    return [
+      {
+        text,
+        definite: definite === true,
+        ...(typeof start_time === 'number' && { startMs: start_time }),
+        ...(typeof end_time === 'number' && { endMs: end_time })
+      }
+    ]
   })
 }
 
@@ -20,7 +34,13 @@ export class VolcengineUtteranceTracker {
   update(
     utterances: VolcengineUtterance[],
     isFinal: boolean
-  ): { finished: string[]; partial: string } {
+  ): {
+    finished: string[]
+    partial: string
+    finishedEndMs?: number
+    partialStartMs?: number
+    partialEndMs?: number
+  } {
     const finished: string[] = []
     while (
       this.finishedCount < utterances.length &&
@@ -29,12 +49,13 @@ export class VolcengineUtteranceTracker {
       finished.push(utterances[this.finishedCount].text)
       this.finishedCount++
     }
+    const open = utterances.slice(this.finishedCount)
     return {
       finished,
-      partial: utterances
-        .slice(this.finishedCount)
-        .map((utterance) => utterance.text)
-        .join('')
+      partial: open.map((utterance) => utterance.text).join(''),
+      finishedEndMs: utterances[this.finishedCount - 1]?.endMs,
+      partialStartMs: open[0]?.startMs,
+      partialEndMs: open.at(-1)?.endMs
     }
   }
 }

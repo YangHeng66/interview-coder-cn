@@ -197,6 +197,7 @@ export type TranscriptionStatus =
   | 'idle'
   | 'connecting'
   | 'listening'
+  | 'reconnecting'
   | 'finishing'
   | 'stopped'
   | 'error'
