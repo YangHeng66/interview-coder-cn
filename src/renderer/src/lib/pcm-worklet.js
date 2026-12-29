@@ -1,4 +1,3 @@
-/* global AudioWorkletProcessor, registerProcessor */
 class PcmCaptureProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super()
