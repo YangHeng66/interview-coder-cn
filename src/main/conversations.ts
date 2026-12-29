@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ModelMessage } from 'ai'
@@ -113,15 +113,53 @@ async function deserializeConversation(stored: StoredConversation): Promise<Conv
   }
 }
 
+function summarize(conversation: ConversationSummary): ConversationSummary {
+  const { id, title, mode, createdAt, updatedAt } = conversation
+  return { id, title, mode, createdAt, updatedAt }
+}
+
+/** The index only repeats what every conversation file says about itself */
+async function rebuildManifest(): Promise<Manifest> {
+  const files = (await readdir(directory())).filter(
+    (name) => name.endsWith('.json') && !name.startsWith('index.')
+  )
+  const conversations: ConversationSummary[] = []
+  for (const file of files) {
+    try {
+      const stored = JSON.parse(await readFile(join(directory(), file), 'utf8')) as Conversation
+      conversations.push(summarize(stored))
+    } catch (error) {
+      console.error(`Skipped unreadable conversation file ${file}:`, error)
+    }
+  }
+  return { conversations, active: { screenshot: null, chat: null } }
+}
+
+/** Runs before the window exists, so a damaged file must not reject: the app would stay invisible */
 export async function initializeConversations() {
   await mkdir(directory(), { recursive: true })
+  const indexPath = join(directory(), 'index.json')
   try {
-    manifest = JSON.parse(await readFile(join(directory(), 'index.json'), 'utf8')) as Manifest
+    manifest = JSON.parse(await readFile(indexPath, 'utf8')) as Manifest
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error('Conversation index could not be read, rebuilding it:', error)
+      await rename(indexPath, join(directory(), `index.corrupt-${Date.now()}.json`)).catch(
+        () => undefined
+      )
+    }
+    manifest = await rebuildManifest()
+    if (manifest.conversations.length) queueSave()
   }
-  for (const id of Object.values(manifest.active)) {
-    if (id) await loadConversation(id)
+  for (const mode of ['screenshot', 'chat'] as const) {
+    const id = manifest.active[mode]
+    if (!id) continue
+    try {
+      await loadConversation(id)
+    } catch (error) {
+      console.error(`Open ${mode} conversation could not be read, starting a new one:`, error)
+      manifest.active[mode] = null
+    }
   }
 }
 
@@ -138,13 +176,7 @@ function queueSave() {
 
 function touch(conversation: Conversation) {
   conversation.updatedAt = new Date().toISOString()
-  const summary: ConversationSummary = {
-    id: conversation.id,
-    title: conversation.title,
-    mode: conversation.mode,
-    createdAt: conversation.createdAt,
-    updatedAt: conversation.updatedAt
-  }
+  const summary = summarize(conversation)
   const index = manifest.conversations.findIndex((item) => item.id === conversation.id)
   if (index === -1) manifest.conversations.push(summary)
   else manifest.conversations[index] = summary
