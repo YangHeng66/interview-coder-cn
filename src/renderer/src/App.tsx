@@ -8,6 +8,7 @@ import KnowledgePage from '@/knowledge'
 import { OverlayToolbar } from '@/coder/OverlayToolbar'
 import { useSettingsStore } from '@/lib/store/settings'
 import { useShortcutsStore } from '@/lib/store/shortcuts'
+import { getBlankSettings } from '@/lib/settings-sync'
 import { getCloneableFields } from '@/lib/utils'
 import { useKnowledgeStore } from '@/lib/store/knowledge'
 import { ProtectedHints } from '@/components/ProtectedHints'
@@ -23,18 +24,7 @@ export default function App() {
   useEffect(() => {
     if (isToolbar) return
     window.api.getAppSettings().then((settings) => {
-      const blankFields = Object.keys(settings).filter(
-        (key) => settings[key] && !settingsStore[key]
-      )
-      settingsStore.syncSettings(
-        blankFields.reduce(
-          (acc, key) => {
-            acc[key] = settings[key]
-            return acc
-          },
-          {} as Partial<typeof settingsStore>
-        )
-      )
+      settingsStore.syncSettings(getBlankSettings(settings, settingsStore))
       setInitialized(true)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps

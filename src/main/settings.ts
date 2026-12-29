@@ -103,8 +103,7 @@ export const settings = {
   contentProtectionEnabled: true,
   /**
    * Dwell time in ms before hovering a toolbar button fires it; 0 disables hover
-   * triggering. The real default lives in the renderer store: App.tsx fills blank
-   * renderer fields from here, so a truthy default would overwrite a user's "off".
+   * triggering. The real default lives in the renderer store.
    */
   toolbarHoverDelay: 0,
   screenshotAutoSave: false,
