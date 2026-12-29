@@ -1,6 +1,6 @@
 
 
-# 桌面多模态 AI 助手
+# AI 面试辅助
 
 <p align="center">
   <img src="./build/icon.png" alt="桌面多模态 AI 助手" width="128" />
