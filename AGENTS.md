@@ -226,6 +226,7 @@ A second `BrowserWindow` (`src/main/toolbar-window.ts`) that renders the `/toolb
 - Uses DashScope (Alibaba Cloud) Fun-ASR real-time ASR via WebSocket (`src/main/transcription.ts`)
 - Requires a separate `dashscopeApiKey` configured in settings
 - Audio is captured in the renderer via `getDisplayMedia()` (system audio), downsampled to 16kHz PCM, and streamed to main process via IPC
+- A connection that already worked is reopened after a drop (`recoverSession`, delays in `app.config.json`), with all audio since the last finished sentence replayed, so the interrupted sentence is recognized again from its start; a failed first connection or a provider rejection is reported right away
 - `TranscriptionBar` is absolute-positioned at the top of the coder page, shows up to 3 lines with auto-scroll
 - On screenshot (`takeScreenshot` / `appendScreenshot`), accumulated transcription text is automatically attached to the AI prompt, then cleared
 - `clearTranscription` shortcut clears text without submitting to AI

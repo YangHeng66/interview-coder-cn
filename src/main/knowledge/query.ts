@@ -8,7 +8,9 @@ export function buildKnowledgeQueryRewritePrompt(
   const context = recentConversation.trim().slice(-MAX_RECENT_CONTEXT_CHARACTERS)
   return [
     context ? `最近对话：\n${context}` : '',
-    `当前问题：\n${question.trim()}`,
+    question.trim()
+      ? `当前问题：\n${question.trim()}`
+      : '当前问题在附带的屏幕截图中，请先识别截图里的题目或提问，忽略与之无关的界面内容。',
     '请输出适合检索的完整改写和技术关键词。'
   ]
     .filter(Boolean)

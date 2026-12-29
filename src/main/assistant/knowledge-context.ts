@@ -33,7 +33,8 @@ export async function retrieveKnowledgeContext(
   query: string,
   requestId?: string,
   recentConversation = '',
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  screenshot?: string
 ): Promise<KnowledgeRetrieval | null> {
   try {
     const knowledgeSnapshot = await knowledgeService.getSnapshot()
@@ -46,9 +47,16 @@ export async function retrieveKnowledgeContext(
     }
 
     let semanticQuery = ''
-    if (settings.knowledgeQueryRewrite && query.trim()) {
+    if (settings.knowledgeQueryRewrite && (query.trim() || screenshot)) {
       try {
-        semanticQuery = await rewriteKnowledgeQuery(mode, query, recentConversation, abortSignal)
+        semanticQuery = await rewriteKnowledgeQuery(
+          mode,
+          query,
+          recentConversation,
+          abortSignal,
+          // Text is cheaper and faster to work with, so the image is only read without it
+          query.trim() ? undefined : screenshot
+        )
       } catch (error) {
         if (abortSignal?.aborted) return null
         console.warn('AI knowledge query rewrite failed; using the original query:', error)

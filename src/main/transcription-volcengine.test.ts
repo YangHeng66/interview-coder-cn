@@ -35,6 +35,20 @@ describe('VolcengineUtteranceTracker', () => {
     ).toEqual({ finished: [], partial: '先简单介绍' })
   })
 
+  it('tells where the finished and the open utterances lie in the audio', () => {
+    const tracker = new VolcengineUtteranceTracker()
+
+    expect(
+      tracker.update(
+        [
+          { text: '你好。', definite: true, startMs: 100, endMs: 900 },
+          { text: '先', definite: false, startMs: 1500, endMs: 1800 }
+        ],
+        false
+      )
+    ).toMatchObject({ finishedEndMs: 900, partialStartMs: 1500, partialEndMs: 1800 })
+  })
+
   it('finishes everything left on the final packet', () => {
     const tracker = new VolcengineUtteranceTracker()
 
@@ -55,7 +69,7 @@ describe('parseVolcengineUtterances', () => {
         { definite: true }
       ])
     ).toEqual([
-      { text: '你好', definite: true },
+      { text: '你好', definite: true, startMs: 0 },
       { text: '先', definite: false }
     ])
   })

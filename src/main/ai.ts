@@ -7,6 +7,7 @@ import {
   DEEPSEEK_API_BASE_URL,
   DEEPSEEK_DEFAULT_MODEL,
   DEFAULT_CHAT_SYSTEM_PROMPT,
+  getImageMediaType,
   normalizeThinkingLevelForModel,
   type ApiProtocol,
   type ThinkingLevel
@@ -106,6 +107,19 @@ function getDeepSeekReasoningEffort(level: ThinkingLevel): 'low' | 'high' | unde
   return undefined
 }
 
+/**
+ * Claude 4.7+ rejects thinking budgets and 4.5 and older reject adaptive thinking; 4.6 takes
+ * both. Other models behind a Messages-compatible API keep the budget form.
+ */
+function usesAdaptiveThinking({ apiProtocol, model }: ConnectionSettings): boolean {
+  if (apiProtocol !== 'messages') return false
+  // The minor version has one or two digits; a longer number is a release date
+  const version = /claude-(?:[a-z]+-)?(\d+)(?:[-.](\d{1,2})(?!\d))?/i.exec(model)
+  if (!version) return false
+  const major = Number(version[1])
+  return major > 4 || (major === 4 && Number(version[2] ?? 0) >= 6)
+}
+
 function createProviderFetch(
   connection: ConnectionSettings,
   transport: typeof globalThis.fetch
@@ -116,6 +130,13 @@ function createProviderFetch(
     if (connection.thinkingLevel !== 'auto' && typeof init?.body === 'string') {
       try {
         const body = JSON.parse(init.body) as Record<string, unknown>
+        if (usesAdaptiveThinking(connection) && connection.thinkingLevel !== 'none') {
+          const level = connection.thinkingLevel
+          body.thinking = { type: 'adaptive' }
+          body.output_config = { effort: level === 'minimal' ? 'low' : level }
+          // Thinking counts toward max_tokens; the SDK adds the budget itself for the budget form
+          body.max_tokens = Number(body.max_tokens) + appConfig.messagesThinkingBudgets[level]
+        }
         if (connection.enableThinkingSwitch && body.thinking == null) {
           body.thinking = { type: connection.thinkingLevel === 'none' ? 'disabled' : 'enabled' }
         }
@@ -182,6 +203,8 @@ export function getProviderOptions(
   if (connection.apiProtocol === 'messages') {
     const level = connection.thinkingLevel
     if (level === 'auto') return undefined
+    // The installed SDK has no adaptive option; createProviderFetch writes it to the payload
+    if (level !== 'none' && usesAdaptiveThinking(connection)) return undefined
     return {
       anthropic: {
         thinking:
@@ -242,9 +265,11 @@ export async function rewriteKnowledgeQuery(
   mode: StreamKind,
   question: string,
   recentConversation = '',
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  /** Read the question from this image when there is no text to search with */
+  screenshot?: string
 ): Promise<string> {
-  if (!question.trim()) return ''
+  if (!question.trim() && !screenshot) return ''
   const connection = mode === 'chat' ? getChatConnection() : getVisionConnection()
   if (!connection.apiKey.trim() || !connection.model.trim()) return ''
   const rewriteSignal = abortSignal
@@ -254,7 +279,23 @@ export async function rewriteKnowledgeQuery(
   const result = await generateText({
     model: createLanguageModel(connection),
     system: KNOWLEDGE_QUERY_REWRITE_SYSTEM_PROMPT,
-    prompt: buildKnowledgeQueryRewritePrompt(question, recentConversation),
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: buildKnowledgeQueryRewritePrompt(question, recentConversation) },
+          ...(screenshot
+            ? [
+                {
+                  type: 'image' as const,
+                  image: screenshot,
+                  mediaType: getImageMediaType(screenshot)
+                }
+              ]
+            : [])
+        ]
+      }
+    ],
     maxOutputTokens: appConfig.performance.knowledgeRewriteMaxTokens,
     maxRetries: 1,
     providerOptions: getProviderOptions(connection),

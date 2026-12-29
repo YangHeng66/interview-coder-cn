@@ -16,7 +16,11 @@ import appConfig from '../../app.config.json'
 
 const config = appConfig.transcription
 const FINISH_TIMEOUT_MS = config.finishTimeoutMs
-const PARTIAL_IDLE_TIMEOUT_MS = config.partialIdleMs
+/** Volcengine's corrected sentence arrives later; the raw words must not be used just before it */
+const PARTIAL_IDLE_TIMEOUT_MS: Record<TranscriptionConfig['provider'], number> = {
+  dashscope: config.partialIdleMs,
+  volcengine: config.volcenginePartialIdleMs
+}
 const VOLCENGINE_FULL_REQUEST_HEADER = Buffer.from([0x11, 0x10, 0x11, 0x00])
 const VOLCENGINE_AUDIO_REQUEST_HEADER = Buffer.from([0x11, 0x20, 0x01, 0x00])
 const VOLCENGINE_FINAL_AUDIO_REQUEST_HEADER = Buffer.from([0x11, 0x22, 0x01, 0x00])
@@ -27,23 +31,39 @@ const CHANNEL_LABELS: Record<TranscriptionChannel, string> = {
 }
 
 type TranscriptionSession = {
-  /** Provider task / connect id, unique per connection */
+  /** Provider task / connect id, renewed for every connection */
   id: string
   run: TranscriptionRun
   /** null when the run captures a single audio source */
   channel: TranscriptionChannel | null
   config: TranscriptionConfig
   socket: WebSocket
-  ready: boolean
   taskStarted: boolean
   finishing: boolean
-  pendingAudio: Buffer | null
   finishTimer: NodeJS.Timeout | null
   partialTimer: NodeJS.Timeout | null
   partialSnapshot: string
-  startupAudio: Buffer[]
-  startupBytes: number
+  /** Captured audio that has not become a finished sentence yet; a new connection gets it again */
+  audio: Buffer[]
+  audioBytes: number
+  /** How many of `audio` went out on the current connection */
+  sentCount: number
+  /** Where `audio` begins in the audio of the current connection */
+  audioStartMs: number
+  /** The sentence being spoken and its place in the audio of the current connection */
+  partial: { text: string; startMs: number; endMs: number } | null
+  /** Replayed audio repeats the start of a sentence whose text is already shown */
+  catchingUp: boolean
   connectionTimer: NodeJS.Timeout | null
+  /** null until the current connection accepted the task */
+  readyAt: number | null
+  /** Set once any connection worked: from then on a drop is an outage, not a wrong setup */
+  everReady: boolean
+  reconnectAttempts: number
+  reconnectTimer: NodeJS.Timeout | null
+  /** When the current outage began; null while the connection is considered stable */
+  outageStartedAt: number | null
+  heartbeatTimer: NodeJS.Timeout | null
   /** Volcengine only: which utterances of the cumulative result are already finished */
   utterances: VolcengineUtteranceTracker
   completion: Promise<void>
@@ -59,7 +79,7 @@ type TranscriptionRun = {
   completion: Promise<void> | null
 }
 
-export type TranscriptionEventReason = 'provider' | 'silence' | 'stopped'
+export type TranscriptionEventReason = 'provider' | 'silence' | 'stopped' | 'disconnected'
 
 export type TranscriptionEvent = {
   text: string
@@ -160,16 +180,40 @@ function schedulePartialFinalization(session: TranscriptionSession): void {
     }
     logTimeline('silence-final', { channel: session.channel, text: snapshot })
     publishTranscription(speaker, false, 'silence')
-  }, PARTIAL_IDLE_TIMEOUT_MS)
+  }, PARTIAL_IDLE_TIMEOUT_MS[session.config.provider])
 }
 
 /** Providers repeat unchanged results during silence; only a change counts as speech */
-function publishPartial(session: TranscriptionSession, text: string): void {
+function publishPartial(
+  session: TranscriptionSession,
+  text: string,
+  startMs?: number,
+  endMs?: number
+): void {
+  if (session.catchingUp && session.partial && text.length < session.partial.text.length) return
+  session.catchingUp = false
+  session.partial = text
+    ? {
+        text,
+        startMs: startMs ?? session.partial?.startMs ?? session.audioStartMs,
+        endMs: endMs ?? sentUntilMs(session)
+      }
+    : null
   const speaker = speakerOf(session)
   const before = transcript.getSpeakerText(speaker)
   transcript.updatePartial(speaker, text)
   if (transcript.getSpeakerText(speaker) !== before) publishTranscription(speaker, true)
   schedulePartialFinalization(session)
+}
+
+function publishSentence(session: TranscriptionSession, text: string, endMs?: number): void {
+  const speaker = speakerOf(session)
+  clearPartialTimer(session)
+  session.partial = null
+  session.catchingUp = false
+  dropAudioBefore(session, endMs ?? sentUntilMs(session))
+  transcript.finishSentence(speaker, text)
+  publishTranscription(speaker, false, 'provider')
 }
 
 function publishStatus(run: TranscriptionRun, status: TranscriptionStatus): void {
@@ -184,13 +228,64 @@ function publishListeningIfReady(run: TranscriptionRun): void {
 
 function markReady(session: TranscriptionSession): void {
   session.taskStarted = true
+  session.everReady = true
+  session.readyAt = Date.now()
   logTimeline('session-ready', { channel: session.channel })
   if (session.connectionTimer) clearTimeout(session.connectionTimer)
   session.connectionTimer = null
+  startHeartbeat(session)
   publishListeningIfReady(session.run)
-  for (const audio of session.startupAudio) sendAudio(session, audio)
-  session.startupAudio = []
-  session.startupBytes = 0
+  prepareReplay(session)
+  sendAudio(session)
+}
+
+/** The unfinished sentence is recognized again from its start, so words lost on the way return */
+function prepareReplay(session: TranscriptionSession): void {
+  const { partial } = session
+  if (partial && session.audioStartMs > partial.startMs) {
+    // Its start is no longer buffered: keep the text and continue behind it
+    const speaker = speakerOf(session)
+    const unfinished = transcript
+      .getLines()
+      .some((line) => line.speaker === speaker && line.partialText)
+    clearPartialTimer(session)
+    transcript.finalizePartial(speaker)
+    if (unfinished) publishTranscription(speaker, false, 'disconnected')
+    dropAudioBefore(session, partial.endMs)
+    session.partial = null
+  } else if (partial) {
+    partial.startMs -= session.audioStartMs
+    partial.endMs -= session.audioStartMs
+    session.catchingUp = true
+  }
+  session.audioStartMs = 0
+}
+
+function stopHeartbeat(session: TranscriptionSession): void {
+  if (session.heartbeatTimer) clearInterval(session.heartbeatTimer)
+  session.heartbeatTimer = null
+}
+
+/** A network switch can leave a dead connection open without any close or error event */
+function startHeartbeat(session: TranscriptionSession): void {
+  const { socket } = session
+  // Only a server that has answered a ping before is expected to answer the next one
+  let answers = false
+  let waiting = false
+  socket.on('pong', () => {
+    answers = true
+    waiting = false
+  })
+  stopHeartbeat(session)
+  session.heartbeatTimer = setInterval(() => {
+    if (socket.readyState !== WebSocket.OPEN) return
+    if (answers && waiting) {
+      recoverSession(session, '语音服务无响应')
+      return
+    }
+    waiting = true
+    socket.ping()
+  }, config.heartbeatMs)
 }
 
 function notifyStopped(run: TranscriptionRun): void {
@@ -223,7 +318,9 @@ function finishSession(session: TranscriptionSession, notify = true): void {
   }
   clearPartialTimer(session)
   if (session.connectionTimer) clearTimeout(session.connectionTimer)
-  session.startupAudio = []
+  if (session.reconnectTimer) clearTimeout(session.reconnectTimer)
+  stopHeartbeat(session)
+  session.audio = []
   const speaker = speakerOf(session)
   logTimeline('session-finish', {
     channel: session.channel,
@@ -263,6 +360,49 @@ function failSession(session: TranscriptionSession, message: string): void {
   publishStatus(run, 'error')
   finishRun(run)
   notifyStopped(run)
+}
+
+/**
+ * Reopens the connection after an outage. A first connection that fails, or one the provider
+ * rejects (key, quota, parameters), is reported instead: trying again would only hide the reason.
+ */
+function recoverSession(session: TranscriptionSession, message: string, rejected = false): void {
+  if (!isActive(session)) return
+  const stable =
+    session.readyAt !== null && Date.now() - session.readyAt >= config.reconnectStableMs
+  if (stable || session.outageStartedAt === null) {
+    session.reconnectAttempts = 0
+    session.outageStartedAt = Date.now()
+  }
+  if (
+    session.finishing ||
+    !session.everReady ||
+    (rejected && !stable) ||
+    Date.now() - session.outageStartedAt >= config.reconnectGiveUpMs
+  ) {
+    failSession(session, message)
+    return
+  }
+
+  const delays = config.reconnectDelaysMs
+  const delay = delays[Math.min(session.reconnectAttempts++, delays.length - 1)]
+  console.warn(`[Transcription:${session.config.provider}] ${message}; reconnecting in ${delay}ms`)
+  logTimeline('session-reconnect', { channel: session.channel, message, delay })
+  if (session.connectionTimer) clearTimeout(session.connectionTimer)
+  session.connectionTimer = null
+  stopHeartbeat(session)
+  disposeSocket(session.socket)
+  session.taskStarted = false
+  session.readyAt = null
+  session.sentCount = 0
+
+  session.run.listening = false
+  publishStatus(session.run, 'reconnecting')
+  session.reconnectTimer = setTimeout(() => {
+    session.reconnectTimer = null
+    session.id = randomUUID()
+    openConnection(session)
+  }, delay)
 }
 
 function scheduleFinishTimeout(session: TranscriptionSession): void {
@@ -320,36 +460,42 @@ function sendSocketData(
   data: string | Buffer,
   errorMessage: string
 ): void {
-  if (!isActive(session) || session.socket.readyState !== WebSocket.OPEN) return
+  const { socket } = session
+  if (!isActive(session) || socket.readyState !== WebSocket.OPEN) return
   try {
-    session.socket.send(data, (error) => {
-      if (error) failSession(session, `${errorMessage}：${error.message}`)
+    socket.send(data, (error) => {
+      // Sends pending on a replaced connection fail late and say nothing about the new one
+      if (error && session.socket === socket) {
+        recoverSession(session, `${errorMessage}：${error.message}`)
+      }
     })
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    failSession(session, `${errorMessage}：${detail}`)
+    recoverSession(session, `${errorMessage}：${detail}`)
   }
 }
 
 function attachCommonSocketHandlers(session: TranscriptionSession): void {
   session.socket.on('error', (error) => {
-    failSession(session, error.message || '语音服务 WebSocket 连接失败')
+    recoverSession(session, error.message || '语音服务 WebSocket 连接失败')
   })
 
   session.socket.on('unexpected-response', (_request, response) => {
-    failSession(session, `语音服务连接失败（HTTP ${response.statusCode ?? '未知'}）`)
+    const { statusCode } = response
+    const hint =
+      statusCode === 401 || statusCode === 403 ? '，请检查 API Key 是否正确、服务是否已开通' : ''
+    recoverSession(session, `语音服务连接失败（HTTP ${statusCode ?? '未知'}）${hint}`)
   })
 
   session.socket.on('close', () => {
     if (session.finishing) finishSession(session)
-    else failSession(session, '语音服务连接已断开')
+    else recoverSession(session, '语音服务连接已断开')
   })
 }
 
 function attachDashScopeHandlers(session: TranscriptionSession): void {
   session.socket.on('open', () => {
     if (!isActive(session)) return
-    session.ready = true
     sendSocketData(
       session,
       JSON.stringify({
@@ -391,7 +537,8 @@ function attachDashScopeHandlers(session: TranscriptionSession): void {
 
         const text = typeof sentence.text === 'string' ? sentence.text : ''
         const sentenceEnd = sentence.sentence_end === true
-        const speaker = speakerOf(session)
+        const readMs = (value: unknown) => (typeof value === 'number' ? value : undefined)
+        const endMs = readMs(sentence.end_time)
         logTimeline('asr', {
           channel: session.channel,
           final: sentenceEnd,
@@ -401,17 +548,15 @@ function attachDashScopeHandlers(session: TranscriptionSession): void {
           text
         })
         if (sentenceEnd) {
-          clearPartialTimer(session)
-          transcript.finishSentence(speaker, text)
-          publishTranscription(speaker, false, 'provider')
+          publishSentence(session, text, endMs)
         } else {
-          publishPartial(session, text)
+          publishPartial(session, text, readMs(sentence.begin_time), endMs)
         }
         return
       }
 
       if (event === 'task-failed') {
-        failSession(session, message.header?.error_message || '百炼语音识别失败')
+        recoverSession(session, message.header?.error_message || '百炼语音识别失败', true)
         return
       }
 
@@ -533,7 +678,7 @@ function handleVolcengineMessage(session: TranscriptionSession, data: WebSocket.
   const frame = parseVolcengineFrame(data)
   if (frame.messageType === 0x0f) {
     const code = frame.errorCode === null ? '' : `（${frame.errorCode}）`
-    failSession(session, `豆包语音识别失败${code}：${getVolcengineErrorMessage(frame)}`)
+    recoverSession(session, `豆包语音识别失败${code}：${getVolcengineErrorMessage(frame)}`, true)
     return
   }
   if (frame.messageType !== 0x09) return
@@ -548,7 +693,7 @@ function handleVolcengineMessage(session: TranscriptionSession, data: WebSocket.
         const parsed = parseVolcengineUtterances(rawUtterances)
         // show_utterances is requested; without it the cumulative text is one open utterance
         const utterances = parsed.length ? parsed : [{ text: resultRecord.text, definite: false }]
-        const { finished, partial } = session.utterances.update(utterances, frame.isFinal)
+        const { finished, partial, ...place } = session.utterances.update(utterances, frame.isFinal)
         // result.text is cumulative, so only the tail is logged to keep the file linear in size
         logTimeline('asr', {
           channel: session.channel,
@@ -559,14 +704,9 @@ function handleVolcengineMessage(session: TranscriptionSession, data: WebSocket.
           tail: rawUtterances.slice(-2).map(summarizeVolcengineUtterance)
         })
 
-        const speaker = speakerOf(session)
-        if (finished.length) {
-          clearPartialTimer(session)
-          // One call: the partial these came from may already span several of them
-          transcript.finishSentence(speaker, finished.join(''))
-          publishTranscription(speaker, false, 'provider')
-        }
-        if (partial) publishPartial(session, partial)
+        // One call: the partial these came from may already span several of them
+        if (finished.length) publishSentence(session, finished.join(''), place.finishedEndMs)
+        if (partial) publishPartial(session, partial, place.partialStartMs, place.partialEndMs)
       }
     }
   }
@@ -590,7 +730,6 @@ function summarizeVolcengineUtterance(value: unknown): Record<string, unknown> {
 function attachVolcengineHandlers(session: TranscriptionSession): void {
   session.socket.on('open', () => {
     if (!isActive(session)) return
-    session.ready = true
     sendSocketData(
       session,
       createVolcengineFullRequest(session.config, session.id),
@@ -610,21 +749,44 @@ function attachVolcengineHandlers(session: TranscriptionSession): void {
   })
 }
 
-function createSession(
-  run: TranscriptionRun,
-  config: TranscriptionConfig,
-  channel: TranscriptionChannel | null,
-  sessionId: string
-): TranscriptionSession {
+function createSocket(config: TranscriptionConfig, connectionId: string): WebSocket {
   const headers =
     config.provider === 'dashscope'
       ? { Authorization: `bearer ${config.apiKey}` }
       : {
           'X-Api-Key': config.apiKey,
           'X-Api-Resource-Id': config.resourceId,
-          'X-Api-Connect-Id': sessionId
+          'X-Api-Connect-Id': connectionId
         }
-  const socket = new WebSocket(config.wsUrl, { headers })
+  return new WebSocket(config.wsUrl, { headers })
+}
+
+function watchConnection(session: TranscriptionSession): void {
+  session.connectionTimer = setTimeout(
+    () => recoverSession(session, '语音服务连接超时'),
+    config.connectionTimeoutMs
+  )
+  attachCommonSocketHandlers(session)
+  if (session.config.provider === 'dashscope') {
+    attachDashScopeHandlers(session)
+  } else {
+    attachVolcengineHandlers(session)
+  }
+}
+
+function openConnection(session: TranscriptionSession): void {
+  session.socket = createSocket(session.config, session.id)
+  // The provider counts utterances per connection
+  session.utterances = new VolcengineUtteranceTracker()
+  watchConnection(session)
+}
+
+function createSession(
+  run: TranscriptionRun,
+  config: TranscriptionConfig,
+  channel: TranscriptionChannel | null,
+  sessionId: string
+): TranscriptionSession {
   let complete!: () => void
   const completion = new Promise<void>((resolve) => {
     complete = resolve
@@ -634,32 +796,31 @@ function createSession(
     run,
     channel,
     config,
-    socket,
-    ready: false,
+    socket: createSocket(config, sessionId),
     taskStarted: false,
     finishing: false,
-    pendingAudio: null,
     finishTimer: null,
     partialTimer: null,
     partialSnapshot: '',
-    startupAudio: [],
-    startupBytes: 0,
+    audio: [],
+    audioBytes: 0,
+    sentCount: 0,
+    audioStartMs: 0,
+    partial: null,
+    catchingUp: false,
     connectionTimer: null,
+    readyAt: null,
+    everReady: false,
+    reconnectAttempts: 0,
+    reconnectTimer: null,
+    outageStartedAt: null,
+    heartbeatTimer: null,
     utterances: new VolcengineUtteranceTracker(),
     completion,
     complete
   }
 
-  session.connectionTimer = setTimeout(
-    () => failSession(session, '语音服务连接超时'),
-    appConfig.transcription.connectionTimeoutMs
-  )
-  attachCommonSocketHandlers(session)
-  if (config.provider === 'dashscope') {
-    attachDashScopeHandlers(session)
-  } else {
-    attachVolcengineHandlers(session)
-  }
+  watchConnection(session)
   return session
 }
 
@@ -713,8 +874,7 @@ function finishSessionGracefully(session: TranscriptionSession): void {
       '结束百炼语音识别失败'
     )
   } else {
-    const finalAudio = session.pendingAudio ?? Buffer.alloc(0)
-    session.pendingAudio = null
+    const finalAudio = session.audio[session.sentCount] ?? Buffer.alloc(0)
     sendSocketData(session, createVolcengineAudioRequest(finalAudio, true), '结束豆包语音识别失败')
   }
 
@@ -755,6 +915,37 @@ function setTranscriptionChannels(runId: string, channels: unknown): void {
   publishListeningIfReady(run)
 }
 
+/** 16-bit mono PCM */
+function bytesOf(durationMs: number): number {
+  return (config.sampleRate * 2 * durationMs) / 1000
+}
+
+function durationOf(bytes: number): number {
+  return bytes / bytesOf(1)
+}
+
+function sentUntilMs(session: TranscriptionSession): number {
+  return session.audio
+    .slice(0, session.sentCount)
+    .reduce((end, chunk) => end + durationOf(chunk.length), session.audioStartMs)
+}
+
+function dropOldestAudio(session: TranscriptionSession): void {
+  const { length } = session.audio.shift()!
+  session.audioBytes -= length
+  session.audioStartMs += durationOf(length)
+  if (session.sentCount > 0) session.sentCount--
+}
+
+function dropAudioBefore(session: TranscriptionSession, endMs: number): void {
+  while (
+    session.audio.length > 0 &&
+    session.audioStartMs + durationOf(session.audio[0].length) <= endMs
+  ) {
+    dropOldestAudio(session)
+  }
+}
+
 function handleAudioChunk(runId: string, chunk: ArrayBuffer, channel: unknown): void {
   const run = activeRun
   if (!run || run.id !== runId || !isTranscribing) return
@@ -764,32 +955,29 @@ function handleAudioChunk(runId: string, chunk: ArrayBuffer, channel: unknown): 
   const audio = Buffer.from(chunk)
   if (audio.length === 0) return
 
-  if (!session.taskStarted) {
-    session.startupBytes += audio.length
-    if (session.startupBytes > (config.sampleRate * 2 * config.startupBufferMs) / 1000) {
-      failSession(session, '语音服务尚未就绪，启动音频缓存已满，请重新开始识别')
-      return
-    }
-    session.startupAudio.push(audio)
+  if (!session.everReady && session.audioBytes + audio.length > bytesOf(config.startupBufferMs)) {
+    failSession(session, '语音服务尚未就绪，启动音频缓存已满，请重新开始识别')
     return
   }
-  sendAudio(session, audio)
+  session.audio.push(audio)
+  session.audioBytes += audio.length
+  // An outage may outlast the buffer; the newest audio is what the user still waits for
+  while (session.audioBytes > bytesOf(config.reconnectBufferMs)) dropOldestAudio(session)
+  sendAudio(session)
 }
 
-function sendAudio(session: TranscriptionSession, audio: Buffer): void {
-  if (session.config.provider === 'dashscope') {
-    sendSocketData(session, audio, '发送百炼语音数据失败')
-    return
+function sendAudio(session: TranscriptionSession): void {
+  const isVolcengine = session.config.provider === 'volcengine'
+  // Volcengine marks the end on an audio frame, so the newest chunk waits for the next one or a stop
+  const ready = session.audio.length - (isVolcengine ? 1 : 0)
+  while (session.taskStarted && session.sentCount < ready) {
+    const audio = session.audio[session.sentCount++]
+    if (isVolcengine) {
+      sendSocketData(session, createVolcengineAudioRequest(audio, false), '发送豆包语音数据失败')
+    } else {
+      sendSocketData(session, audio, '发送百炼语音数据失败')
+    }
   }
-
-  if (session.pendingAudio) {
-    sendSocketData(
-      session,
-      createVolcengineAudioRequest(session.pendingAudio, false),
-      '发送豆包语音数据失败'
-    )
-  }
-  session.pendingAudio = audio
 }
 
 /** False as soon as a stop is requested, before the provider delivers its last result */

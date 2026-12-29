@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import appConfig from '../../app.config.json'
@@ -45,6 +45,51 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(userData.path, { recursive: true, force: true })
+})
+
+describe('initializeConversations', () => {
+  async function saveChat(text: string) {
+    const { newConversation, recordChatEvent, flushConversations } = await load()
+    const { id } = newConversation('chat')
+    chatMessage(recordChatEvent, text)
+    await flushConversations()
+    return id
+  }
+
+  it('rebuilds the history from the conversation files when the index is unreadable', async () => {
+    const id = await saveChat('第一题')
+    writeFileSync(join(directory(), 'index.json'), '\0\0\0')
+
+    const { listConversations, flushConversations } = await load()
+
+    expect(listConversations().conversations).toMatchObject([{ id, title: '第一题', mode: 'chat' }])
+    expect(readdirSync(directory())).toContainEqual(
+      expect.stringMatching(/^index\.corrupt-\d+\.json$/)
+    )
+    await flushConversations()
+    expect(readIndex().conversations).toMatchObject([{ id }])
+  })
+
+  it('leaves unreadable conversation files out of a rebuilt history', async () => {
+    const id = await saveChat('第一题')
+    writeFileSync(conversationFile('broken'), '{')
+    writeFileSync(join(directory(), 'index.json'), '')
+
+    const { listConversations } = await load()
+
+    expect(listConversations().conversations.map((item) => item.id)).toEqual([id])
+  })
+
+  it('starts with a new conversation when the open one cannot be read', async () => {
+    const id = await saveChat('第一题')
+    writeFileSync(conversationFile(id), '{')
+
+    const { activeConversation, listConversations } = await load()
+
+    expect(activeConversation('chat').id).not.toBe(id)
+    // Still listed, so the user can see it is there and gets the error when opening it
+    expect(listConversations().conversations.map((item) => item.id)).toEqual([id])
+  })
 })
 
 describe('deleteConversations', () => {
