@@ -53,7 +53,12 @@ export function ReaderPreferences() {
         />
       </div>
       <div className="preference-row">
-        <label htmlFor="rewrite-query">AI 查询改写</label>
+        <label htmlFor="rewrite-query">
+          AI 查询改写
+          <span className="ml-2 text-xs font-light">
+            用于检索知识库；只有截图、没有语音时，需开启才能检索。每次提问会多调用一次模型
+          </span>
+        </label>
         <Switch
           id="rewrite-query"
           checked={knowledgeQueryRewrite}

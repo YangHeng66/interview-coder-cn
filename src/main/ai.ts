@@ -7,6 +7,7 @@ import {
   DEEPSEEK_API_BASE_URL,
   DEEPSEEK_DEFAULT_MODEL,
   DEFAULT_CHAT_SYSTEM_PROMPT,
+  getImageMediaType,
   normalizeThinkingLevelForModel,
   type ApiProtocol,
   type ThinkingLevel
@@ -264,9 +265,11 @@ export async function rewriteKnowledgeQuery(
   mode: StreamKind,
   question: string,
   recentConversation = '',
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  /** Read the question from this image when there is no text to search with */
+  screenshot?: string
 ): Promise<string> {
-  if (!question.trim()) return ''
+  if (!question.trim() && !screenshot) return ''
   const connection = mode === 'chat' ? getChatConnection() : getVisionConnection()
   if (!connection.apiKey.trim() || !connection.model.trim()) return ''
   const rewriteSignal = abortSignal
@@ -276,7 +279,23 @@ export async function rewriteKnowledgeQuery(
   const result = await generateText({
     model: createLanguageModel(connection),
     system: KNOWLEDGE_QUERY_REWRITE_SYSTEM_PROMPT,
-    prompt: buildKnowledgeQueryRewritePrompt(question, recentConversation),
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: buildKnowledgeQueryRewritePrompt(question, recentConversation) },
+          ...(screenshot
+            ? [
+                {
+                  type: 'image' as const,
+                  image: screenshot,
+                  mediaType: getImageMediaType(screenshot)
+                }
+              ]
+            : [])
+        ]
+      }
+    ],
     maxOutputTokens: appConfig.performance.knowledgeRewriteMaxTokens,
     maxRetries: 1,
     providerOptions: getProviderOptions(connection),

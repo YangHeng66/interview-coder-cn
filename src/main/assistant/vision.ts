@@ -95,6 +95,8 @@ async function captureScreenshot(
 
 type VisionStreamOptions = {
   knowledgeQuery: string
+  /** Searched instead when knowledgeQuery is empty */
+  screenshot?: string
   createStream: (onFinish: () => void, knowledgeContext?: string) => AsyncIterable<string>
   /** Commit the turn to the model history; only called when the stream ends naturally */
   onComplete: (response: string) => void
@@ -116,7 +118,8 @@ async function runVisionStream(streamContext: StreamContext, options: VisionStre
       options.knowledgeQuery,
       undefined,
       createRecentKnowledgeContext(visionConversationMessages),
-      signal
+      signal,
+      options.screenshot
     )
     const stream = options.createStream(
       () => notifyVisionStreamFinished(streamContext),
@@ -225,6 +228,7 @@ export async function takeScreenshotAndSolve() {
 
   await runVisionStream(streamContext, {
     knowledgeQuery: transcriptionText,
+    screenshot: screenshotData,
     createStream: (onFinish, knowledgeContext) =>
       getSolutionStream(
         visionConversationMessages,
@@ -284,6 +288,7 @@ export async function appendScreenshot() {
 
   await runVisionStream(streamContext, {
     knowledgeQuery: transcriptionText,
+    screenshot: screenshotData,
     createStream: (onFinish, knowledgeContext) =>
       getGeneralStream(
         visionConversationMessages,

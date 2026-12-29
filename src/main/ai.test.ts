@@ -11,7 +11,7 @@ const settings = vi.hoisted(() => ({
 }))
 vi.mock('./settings', () => ({ settings }))
 
-import { createLanguageModel, getProviderOptions } from './ai'
+import { createLanguageModel, getProviderOptions, rewriteKnowledgeQuery } from './ai'
 
 const reply = (text: string) =>
   Response.json({
@@ -80,5 +80,24 @@ describe('Claude thinking parameters', () => {
     const body = await sentBody('claude-opus-4-7', 'auto')
     expect(body).not.toHaveProperty('thinking')
     expect(body).not.toHaveProperty('output_config')
+  })
+})
+
+describe('rewriteKnowledgeQuery', () => {
+  it('reads the question from the screenshot when there is no text', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => reply('防抖和节流的区别\ndebounce throttle'))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await expect(rewriteKnowledgeQuery('vision', '', '', undefined, '/9j/AAAA')).resolves.toBe(
+        '防抖和节流的区别\ndebounce throttle'
+      )
+      const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+      expect(body.messages[0].content).toEqual([
+        { type: 'text', text: expect.stringContaining('截图') },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/AAAA' } }
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
