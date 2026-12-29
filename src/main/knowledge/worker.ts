@@ -44,15 +44,27 @@ function decodeText(buffer: Buffer): string {
   }
 }
 
+/** The parsers report problems in English and in terms of the file format */
+async function parseDocument<T>(format: string, parse: () => Promise<T>): Promise<T> {
+  try {
+    return await parse()
+  } catch (error) {
+    console.error(`Failed to parse ${format} document:`, error)
+    throw new Error(`无法读取该 ${format} 文件，文件可能已损坏或设有密码`)
+  }
+}
+
 async function extractText(filePath: string): Promise<string> {
   const extension = extname(filePath).toLowerCase()
   const buffer = await readFile(filePath)
   if (extension === '.pdf') {
-    const result = await extractPdfText(new Uint8Array(buffer), { mergePages: true })
+    const result = await parseDocument('PDF', () =>
+      extractPdfText(new Uint8Array(buffer), { mergePages: true })
+    )
     return result.text
   }
   if (extension === '.docx') {
-    const result = await mammoth.extractRawText({ buffer })
+    const result = await parseDocument('DOCX', () => mammoth.extractRawText({ buffer }))
     return result.value
   }
   return decodeText(buffer)
